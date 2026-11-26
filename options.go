@@ -251,7 +251,8 @@ func WithPrepareStmt(enabled bool) Option {
 }
 
 // WithPrepareStmtCache 设置预编译语句缓存的最大条数 maxSize 与存活时间 ttl。
-// 仅在 WithPrepareStmt(true) 时生效；未设置时沿用 GORM 的缓存默认。
+// 仅在 WithPrepareStmt(true) 时生效。非正 TTL 沿用 GORM 默认值；
+// 小于 100ns 的正 TTL 会使 Open/OpenWithDB 返回可由 errors.Is(err, fs.ErrInvalid) 判断的错误。
 func WithPrepareStmtCache(maxSize int, ttl time.Duration) Option {
 	return func(c *Config) {
 		c.GORM.PrepareStmtMaxSize = maxSize

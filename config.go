@@ -5,6 +5,7 @@ import (
 	"database/sql"
 	"errors"
 	"fmt"
+	"io/fs"
 	"maps"
 	"time"
 
@@ -346,6 +347,12 @@ func (c Config) openWithSQLDB(
 	ownsSQLDB bool,
 	driverCfg *mysqldriver.Config,
 ) (*Client, error) {
+	// GORM 预编译缓存将 TTL 分为 100 个清理周期，每个周期至少为 1ns。
+	const minPrepareStmtTTL = 100 * time.Nanosecond
+	if ttl := c.GORM.PrepareStmtTTL; c.GORM.PrepareStmt && ttl > 0 && ttl < minPrepareStmtTTL {
+		return nil, fmt.Errorf("ormx: prepare statement cache TTL %s must be at least %s: %w",
+			ttl, minPrepareStmtTTL, fs.ErrInvalid)
+	}
 	ctx = normalizeContext(ctx)
 	clone := c.Clone()
 	applyPoolConfig(sqlDB, clone.Pool)

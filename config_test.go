@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"io/fs"
 	"math"
 	"strings"
 	"testing"
@@ -241,6 +242,53 @@ func TestOpenWithDBKeepsExternalPoolWhenNoPoolOption(t *testing.T) {
 	// 未传池 Option 时不应覆盖外部连接池的既有设置。
 	if got := sqlDB.Stats().MaxOpenConnections; got != 7 {
 		t.Fatalf("expected external MaxOpenConns to stay 7 without pool option, got %d", got)
+	}
+}
+
+func TestPrepareStmtTTLValidation(t *testing.T) {
+	for _, tc := range []struct {
+		name    string
+		enabled bool
+		ttl     time.Duration
+		invalid bool
+	}{
+		{"smallest", true, time.Nanosecond, true},
+		{"below minimum", true, 99 * time.Nanosecond, true},
+		{"minimum", true, 100 * time.Nanosecond, false},
+		{"default", true, 0, false},
+		{"negative uses default", true, -time.Second, false},
+		{"disabled", false, time.Nanosecond, false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			// 在首次 I/O 截断有效配置，避免启动纳秒级的后台清理 ticker。
+			stop := errors.New("startup ping reached")
+			db, state := newStubDB(withStubPingErrorOnce(stop))
+			defer db.Close()
+			db.SetMaxOpenConns(2)
+			_, err := OpenWithDB(t.Context(), db, WithPrepareStmt(tc.enabled),
+				WithPrepareStmtCache(8, tc.ttl), WithMaxOpenConns(1))
+			if !tc.invalid {
+				if !errors.Is(err, stop) {
+					t.Fatalf("expected startup ping, got %v", err)
+				}
+				return
+			}
+			if !errors.Is(err, fs.ErrInvalid) || db.Stats().MaxOpenConnections != 2 || state.pingCount.Load() != 0 {
+				t.Fatalf("invalid TTL reached borrowed pool: err=%v stats=%+v", err, db.Stats())
+			}
+			if err = db.PingContext(t.Context()); !errors.Is(err, stop) {
+				t.Fatalf("borrowed pool did not reach driver: %v", err)
+			}
+		})
+	}
+
+	cfg := DefaultConfig()
+	cfg.GORM.PrepareStmt = true
+	cfg.GORM.PrepareStmtTTL = time.Nanosecond
+	ctx, cancel := context.WithCancel(t.Context())
+	cancel()
+	if _, err := cfg.Open(ctx); !errors.Is(err, fs.ErrInvalid) {
+		t.Fatalf("direct config validation: %v", err)
 	}
 }
 

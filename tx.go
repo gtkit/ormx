@@ -83,8 +83,7 @@ func WithRetryMaxWait(d time.Duration) TxOption {
 // 重试行为可通过 TxOption 调整；fn 为 nil 时返回错误。
 // 回滚失败时保留回调与回滚两个错误并立即返回，不再重试。
 // 由于会重试，fn 可能被多次调用，必须可重入且幂等（不要依赖闭包外的一次性副作用）。
-// 若 fn 发生 panic，事务会先回滚，随后 panic 继续向上传播（不被吞没为 error），
-// 以保留调用方自身的 panic 处理语义。
+// 若 fn 发生 panic 或调用 runtime.Goexit，事务会先回滚，随后继续传播 panic 或退出 goroutine。
 func (c *Client) WithTx(
 	ctx context.Context, opts *sql.TxOptions, fn func(tx *gorm.DB) error, txOpts ...TxOption,
 ) error {
@@ -174,21 +173,25 @@ func (c *Client) execTx(
 		return isDeadlock(tx.Error), fmt.Errorf("ormx: begin tx: %w", tx.Error)
 	}
 
+	finished := false
 	defer func() {
-		if r := recover(); r != nil {
+		if !finished {
 			_ = tx.Rollback().Error
-			panic(r)
 		}
 	}()
 
 	if err = fn(tx); err != nil {
-		if rbErr := rollbackError(tx); rbErr != nil {
+		rbErr := rollbackError(tx)
+		finished = true
+		if rbErr != nil {
 			return false, errors.Join(err, fmt.Errorf("ormx: rollback tx: %w", rbErr))
 		}
 		return isDeadlock(err), err
 	}
 
-	if err = tx.Commit().Error; err != nil {
+	err = tx.Commit().Error
+	finished = true
+	if err != nil {
 		return isDeadlock(err), fmt.Errorf("ormx: commit tx: %w", err)
 	}
 	return false, nil

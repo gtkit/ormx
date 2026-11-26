@@ -131,6 +131,8 @@ defer client.Close()
 
 #### 连接池
 
+同一进程对同一数据库配置长期复用一个 `Client`。按滚动发布时同时在线的副本数分配连接预算，给其他服务和运维连接留出余量。池满时请求会等待可用连接；在线请求应传入带截止时间的 context，批任务在消费入口限制并发数和排队量。
+
 这四个选项透传到标准库 `sql.DB` 的对应方法（`Open` 用下列默认值初始化；`OpenWithDB` 只应用显式传入的项，其余保持外部 `*sql.DB` 原样）：
 
 | Option | 默认值 | 透传到 | 取值语义 |
@@ -159,7 +161,7 @@ client, err := ormx.Open(ctx,
 |--------|--------|------|
 | `WithGormLogger(log)` | `Discard`（静默） | 设置任意 `gormlogger.Interface` 实现；默认静默，不输出任何 SQL 日志。接 zap 用子包的 `zlogger.Use(zlog, opts...)`，详见下文 zlogger 章节 |
 | `WithPrepareStmt(enabled)` | `false` | 开启预编译语句缓存。默认关闭；适合长生命周期单例 Client，**不要频繁 Open/Close**（GORM 的 TTL 缓存清理 goroutine 不随 `Close` 退出，`Close` 仅释放已缓存语句） |
-| `WithPrepareStmtCache(maxSize, ttl)` | GORM 默认 | 预编译语句缓存容量与 TTL，**仅在 `WithPrepareStmt(true)` 时生效**；不设置时沿用 GORM 的缓存默认 |
+| `WithPrepareStmtCache(maxSize, ttl)` | GORM 默认 | 设置预编译语句缓存的最大条数和寿命，仅在启用预编译时生效。非正 TTL 沿用默认值，1–99ns 返回可由 `errors.Is(err, fs.ErrInvalid)` 判断的初始化错误 |
 | `WithSkipDefaultTransaction(skip)` | `false` | 跳过 GORM 单条写操作的默认事务 |
 | `WithNowFunc(fn)` | `time.Now` | GORM 时间函数（测试注入用） |
 | `WithNamingStrategy(strategy)` | `IdentifierMaxLength: 64` | 整体替换命名策略 |
@@ -239,7 +241,7 @@ err := client.Transaction(ctx, func(tx *gorm.DB) error {
 })
 ```
 
-- `fn` 返回 nil 则提交，返回 error 则回滚；panic 时回滚后继续抛出。
+- `fn` 返回 nil 则提交，返回 error 则回滚。panic 和 `runtime.Goexit` 均先回滚，再继续传播 panic 或退出 goroutine。回调中的数据库操作使用传入的 `tx`，从根 `DB()` 查询会额外申请连接，池满时可能互相等待。
 - 遇到 MySQL 死锁（1213）或锁等待超时（1205）时自动按带抖动的指数退避重试，**默认最多 3 次**。重试意味着 `fn` 可能执行多次，事务内逻辑须幂等。
 - 回调失败且回滚也失败时立即返回，保留两者的错误链，不再重试或发出重试事件；提交失败不会仅因普通网络或 context 错误自动重放事务。
 - 需要指定隔离级别/只读时用 `WithTx(ctx, &sql.TxOptions{...}, fn)`（`Transaction` 等价于 `WithTx(ctx, nil, fn)`）；`WithReadTx(ctx, fn)` 是 `ReadOnly: true` 的便捷形式。
@@ -420,6 +422,7 @@ page, err := paginator.Paginate[Topic](query,
 
   嵌套 scope 只加条件（`Where` 等）时不受影响；普通追加排序若不截断本包排序，也会保留在数据查询末尾，但会从 Count 中移除。投影快照覆盖 `Distinct`、`Selects`、SELECT Clause 与 GROUP BY Clause；请把 `Select`/`Distinct`/`Group` 写在链式调用上。
 - **入参句柄零污染**：内部先把 Statement 私有化再工作，调用后原句柄可安全复用；多个 goroutine 并发把同一句柄传给 `Paginate` 也是安全的（`-race` 覆盖）。**但该句柄同时被用于其它查询（`Find`/`First`/`Count` 等）不安全**——这是 GORM 句柄语义所限，请各 goroutine 自行 `Session`/`WithContext` 派生。
+- 统计和数据查询各自隔离标准 WHERE 条件，含 OR 的组合条件可跨分页请求复用。自定义表达式和 scope 闭包持有的业务数据由调用方保证并发安全。
 - **结构化排序，不拼原始 SQL**：排序经 GORM 的 `clause.OrderBy` 下发，列名由方言引擎加引号——**保留字列（如 `order`）可安全排序**。列名文法校验（点分 1~2 段、每段合法标识符，拒绝纯数字位置排序与空段）作为第二道防线。
 - **自动表名限定**：排序列与主键列在**表名可判定时**自动加表名前缀，消除 Join 场景的列歧义。可判定：纯 Model 查询、`Table("t")`、`Table("db.t")`、`Table("t AS a")`、`Table("t a")`、`Table("(SELECT …) AS a")`（带别名时用别名）。**不可判定**：`Table` 表达式含 JOIN／多表（GORM 提取不出别名，回退基表名会生成 FROM 里不存在的限定名 → Error 1054），此时一律不限定，排序列需调用方自行限定；**自动追加的主键次级排序同样会是裸列名**——多张表都有同名主键列时数据库会报列歧义（MySQL Error 1052，响亮失败）。这类查询请改用 `Model` + `Joins`（schema 表名可判定，主键会被限定），或经 `WithDefaultSort` 指定已限定的排序列并确认主键列名在该查询里不歧义。别名与计算列（不属模型字段）也保持未限定。
 - **排序稳定性**：默认按模型主键排序（自定义主键、复合主键自动识别全集）；指定其他排序列时自动追加**全部主键列**作次级排序，方向跟随主排序，同列不同写法自动去重。**在数据集不变且排序键组合唯一时**翻页不重不漏。

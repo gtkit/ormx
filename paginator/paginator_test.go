@@ -7,6 +7,7 @@ import (
 	"errors"
 	"io"
 	"math"
+	"reflect"
 	"slices"
 	"strings"
 	"sync"
@@ -683,6 +684,63 @@ func TestCallerStatementUntouched(t *testing.T) {
 	}
 	if got := len(caller.Statement.Clauses); got != wantClauses {
 		t.Errorf("入参句柄子句数 = %d, want %d", got, wantClauses)
+	}
+}
+
+func TestSharedOrWhereIsolation(t *testing.T) {
+	state := &scriptState{total: 1, rows: []widget{{1, "a"}}}
+	db := newScriptedDB(t, state)
+	for _, grouped := range []bool{false, true} {
+		filter := db.Or("name = ?", "a").Where("id = ?", 1)
+		caller := filter.Model(&widget{})
+		if grouped {
+			caller = db.Model(&widget{}).Where(filter)
+		}
+		where, ok := filter.Statement.Clauses["WHERE"].Expression.(clause.Where)
+		if !ok {
+			t.Fatal("expected WHERE clause")
+		}
+		exprs := where.Exprs
+		before := slices.Clone(exprs)
+		var wg sync.WaitGroup
+		for range 8 {
+			wg.Go(func() {
+				if _, err := Paginate[widget](caller, Params{}); err != nil {
+					t.Errorf("Paginate: %v", err)
+				}
+			})
+		}
+		wg.Wait()
+		if !reflect.DeepEqual(exprs, before) {
+			t.Fatalf("Paginate mutated caller WHERE (grouped=%v): %v", grouped, exprs)
+		}
+	}
+	queries, args := state.recorded()
+	if len(queries) != 2*8*2 { // 两种条件、八个调用、各执行 Count 和 Find。
+		t.Fatalf("expected 32 queries, got %d", len(queries))
+	}
+	for i, sql := range queries {
+		if !strings.Contains(sql, "id = ? OR name = ?") || len(args[i]) < 2 ||
+			args[i][0] != int64(1) || args[i][1] != "a" {
+			t.Fatalf("unexpected predicate: %s, args=%v", sql, args[i])
+		}
+	}
+}
+
+func TestScopedWhereExpressionIsolation(t *testing.T) {
+	db := newScriptedDB(t, &scriptState{total: 1, rows: []widget{{1, "a"}}})
+	terms := []clause.Expression{
+		clause.Or(clause.Expr{SQL: "name = ?", Vars: []any{"a"}}),
+		clause.Expr{SQL: "id = ?", Vars: []any{1}},
+	}
+	before := slices.Clone(terms)
+	group := &clause.AndConditions{Exprs: []clause.Expression{&clause.Where{Exprs: terms}}}
+	query := db.Model(&widget{}).Scopes(func(tx *gorm.DB) *gorm.DB { return tx.Where(group) })
+	if _, err := Paginate[widget](query, Params{}); err != nil {
+		t.Fatal(err)
+	}
+	if !reflect.DeepEqual(terms, before) {
+		t.Fatal("Paginate mutated a shared scope predicate")
 	}
 }
 

@@ -58,7 +58,55 @@ func (g *statementGuard) ModifyStatement(stmt *gorm.Statement) {
 	}
 	if !intact {
 		_ = stmt.AddError(ErrDeferredPaginationClause)
+		return
 	}
+	isolateWhere(stmt)
+}
+
+// scope 也可以传入共享条件。GORM 构建 WHERE 时可能原地重排表达式，
+// 而 Session 只复制子句表，因此在执行全部 scope 后隔离条件切片。
+func isolateWhere(stmt *gorm.Statement) {
+	const whereName = "WHERE"
+	c := stmt.Clauses[whereName]
+	where, ok := c.Expression.(clause.Where)
+	if !ok || len(where.Exprs) == 0 {
+		return
+	}
+	if len(where.Exprs) == 1 {
+		switch where.Exprs[0].(type) {
+		case clause.Expr, clause.NamedExpr, clause.Eq:
+			return // 单个普通谓词没有可重排的分组。
+		}
+	}
+	where.Exprs = clonePredicates(where.Exprs)
+	c.Expression = where
+	stmt.Clauses[whereName] = c
+}
+
+// clonePredicates 仅复制标准条件分组的切片，叶子中的绑定值沿用调用方的数据。
+func clonePredicates(exprs []clause.Expression) []clause.Expression {
+	cloned := slices.Clone(exprs)
+	for i, expr := range cloned {
+		switch group := expr.(type) {
+		case clause.Where:
+			cloned[i] = clause.Where{Exprs: clonePredicates(group.Exprs)}
+		case clause.AndConditions:
+			cloned[i] = clause.AndConditions{Exprs: clonePredicates(group.Exprs)}
+		case clause.OrConditions:
+			cloned[i] = clause.OrConditions{Exprs: clonePredicates(group.Exprs)}
+		case clause.NotConditions:
+			cloned[i] = clause.NotConditions{Exprs: clonePredicates(group.Exprs)}
+		case *clause.Where:
+			cloned[i] = &clause.Where{Exprs: clonePredicates(group.Exprs)}
+		case *clause.AndConditions:
+			cloned[i] = &clause.AndConditions{Exprs: clonePredicates(group.Exprs)}
+		case *clause.OrConditions:
+			cloned[i] = &clause.OrConditions{Exprs: clonePredicates(group.Exprs)}
+		case *clause.NotConditions:
+			cloned[i] = &clause.NotConditions{Exprs: clonePredicates(group.Exprs)}
+		}
+	}
+	return cloned
 }
 
 // countOrderSafe 允许普通追加排序（它在数据查询里排在本包稳定排序之后，不改变行序），

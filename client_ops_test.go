@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"runtime"
 	"strings"
 	"testing"
 	"time"
@@ -726,6 +727,31 @@ func TestWithTxPanicRollsBackAndRepanics(t *testing.T) {
 		}
 	}()
 	_ = client.WithTx(context.Background(), nil, func(*gorm.DB) error { panic("boom") })
+}
+
+func TestWithTxGoexitReturnsConnection(t *testing.T) {
+	var state *stubDBState
+	client := newStubClient(t, &state)
+	client.SQLDB().SetMaxOpenConns(1)
+	done := make(chan struct{})
+	go func() {
+		defer close(done)
+		_ = client.Transaction(t.Context(), func(*gorm.DB) error {
+			runtime.Goexit()
+			return nil
+		})
+		t.Error("Goexit returned to caller")
+	}()
+	<-done
+
+	ctx, cancel := context.WithTimeout(t.Context(), time.Second)
+	defer cancel()
+	if err := client.PingContext(ctx); err != nil {
+		t.Fatalf("connection unavailable after Goexit: %v", err)
+	}
+	if state.rollbackCount.Load() != 1 || state.commitCount.Load() != 0 {
+		t.Fatal("expected one rollback and no commits")
+	}
 }
 
 func TestWithTxNonDeadlockCommitErrorNoRetry(t *testing.T) {
