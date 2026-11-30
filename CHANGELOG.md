@@ -6,6 +6,12 @@
 
 ## [Unreleased]
 
+## [v1.6.3] - 2026-11-30
+
+### Changed
+
+- MySQL 连接使用 `go-sql-driver/mysql v1.11.0`。驱动列出的服务器支持范围为 MySQL 8.0+ 和 MariaDB 10.11+。
+
 ## [v1.6.2] - 2026-11-26
 
 ### Fixed
